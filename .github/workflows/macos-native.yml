@@ -1,0 +1,245 @@
+name: Build and test macOS native (1.0.27 batch1 CI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_note:
+        description: "Optional note"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-dev:
+    if: github.repository == 's5s58v8nrn-rgb/workbench-build' && github.event.repository.private == false
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - name: Print runner OS and architecture
+        run: |
+          sw_vers
+          uname -m
+          df -h .
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install JS deps
+        run: npm ci
+      - name: Test dev scripts and i18n
+        run: npm run native:test:dev
+      - name: Test archive checks
+        run: python3 -I scripts/native-archive.test.py
+
+  test-core:
+    if: github.repository == 's5s58v8nrn-rgb/workbench-build' && github.event.repository.private == false
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - name: Print runner OS and architecture
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu hw.memsize || true
+          df -h .
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: core-macos-26-intel
+          workspaces: "crates/monocode-gpui -> target"
+          cache-on-failure: true
+      - name: Install JS deps
+        run: npm ci
+      - name: Compile monocode-core tests (host x86_64)
+        timeout-minutes: 30
+        run: cargo test --locked --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-core --profile native-dev --no-run
+      - name: Run monocode-core tests (host x86_64)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          npm run native:test:core 2>&1 | tee "$RUNNER_TEMP/core-tests.log"
+          for name in \
+            a_write_between_the_last_check_and_the_replacement_survives \
+            edits_in_two_places_keep_the_formatting_between_them \
+            joined_paragraphs_edit_like_one_field_and_keep_their_bookmarks \
+            separate_ranges_of_one_paragraph_merge_in_both_orders \
+            overlapping_touching_and_ambiguous_changes_conflict \
+            grapheme_clusters_are_never_split \
+            selections_follow_their_text \
+            a_replacement_taken_back_never_loses_another_programs_version \
+            name_keys_ignore_what_a_mac_volume_ignores \
+            touching_changes_that_replace_nothing_of_each_other_merge \
+            a_line_between_two_edits_stays_open_to_the_other_side \
+            a_clash_names_the_place_in_the_editor \
+            a_caret_in_text_both_sides_added_stays_in_it \
+            an_unconfirmed_antigravity_route_never_borrows_the_agy_report \
+            openai_states_what_it_bills_without_claiming_a_subscription \
+            expired_oauth_with_refresh_token_is_renewable_and_preserves_account_tag \
+            rate_limit_429_returns_backoff_and_same_account_tag \
+            malformed_mono_blocks_do_not_panic_on_load \
+            the_catalog_answers_workspace_polls_without_the_app; do
+            grep -Eq "$name \.\.\. ok" "$RUNNER_TEMP/core-tests.log" || { echo "::error::$name did not pass"; exit 1; }
+          done
+      - name: Verify mobile-link unit tests (host x86_64)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          OUT=$(cargo test --locked -p monocode-mobile-link --lib)
+          printf '%s\n' "$OUT"
+          printf '%s\n' "$OUT" | grep -Eq 'legacy_identity_keys_and_proofs_remain_compatible \.\.\. ok'
+          printf '%s\n' "$OUT" | grep -Eq 'enrollment_proof_binds_both_device_and_invitation \.\.\. ok'
+          printf '%s\n' "$OUT" | grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;'
+
+  test-gpui:
+    if: github.repository == 's5s58v8nrn-rgb/workbench-build' && github.event.repository.private == false
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "3"
+      CFLAGS: "-O3 -DNDEBUG"
+    steps:
+      - name: Print runner OS and architecture
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
+          df -h .
+          sudo mdutil -a -i off || true
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: gpui-macos-26-intel
+          workspaces: "crates/monocode-gpui -> target"
+          cache-on-failure: true
+      - name: Install JS deps
+        run: npm ci
+      - name: Optimize QuickJS and mimalloc C deps for x86_64 test runtime budget
+        run: |
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+          cat >> "${CARGO_HOME:-$HOME/.cargo}/config.toml" <<'TOML'
+          [profile.native-dev.package.rquickjs-sys]
+          opt-level = 3
+          [profile.native-dev.package.rquickjs-core]
+          opt-level = 3
+          [profile.native-dev.package.rquickjs]
+          opt-level = 3
+          [profile.native-dev.package.libmimalloc-sys]
+          opt-level = 3
+          TOML
+      - name: Check non-test monocode-gpui binary compiles
+        timeout-minutes: 60
+        run: cargo check --locked --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-gpui --bin monocode-gpui --profile native-dev
+      - name: Compile monocode-gpui tests (host x86_64)
+        timeout-minutes: 90
+        run: cargo test --locked --manifest-path crates/monocode-gpui/Cargo.toml -p monocode-gpui --profile native-dev --no-run
+      - name: Run monocode-gpui tests (host x86_64)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          npm run native:test:gpui 2>&1 | tee "$RUNNER_TEMP/gpui-tests.log"
+          for name in \
+            docx_merge_keeps_unsaved_and_repeated_external_edits_until_one_save \
+            docx_save_before_the_poll_merges_the_same_paragraph \
+            docx_new_lines_stay_in_their_field_across_saves_and_external_edits \
+            docx_save_follows_typing_and_an_external_write_while_it_runs \
+            docx_overlap_keeps_both_versions_until_the_user_undoes \
+            docx_composition_ends_before_its_paragraph_is_merged \
+            docx_change_reported_while_busy_is_merged_afterwards \
+            docx_draft_notice_leaves_by_itself_and_moves_nothing \
+            docx_draft_notice_never_hides_an_open_conflict_or_error \
+            docx_same_paragraph_survives_rounds_of_external_edits_and_saves \
+            docx_renumbered_paragraph_ids_do_not_move_an_edit \
+            docx_split_and_joined_paragraphs_keep_unsaved_edits \
+            docx_blanks_and_long_rewrites_are_placed_by_their_neighbours \
+            docx_conflicts_name_their_reason_and_place \
+            docx_saved_text_missing_from_an_external_version_can_be_restored \
+            docx_save_goes_on_after_the_file_was_out_of_reach \
+            docx_draft_copy_is_written_once_whatever_the_disk_does \
+            docx_characters_a_file_cannot_hold_leave_the_paragraph_mergeable \
+            docx_a_later_edit_withdraws_the_load_a_draft_copy_waits_for \
+            docx_conflict_undone_while_a_copy_is_written_does_not_stay_on_screen \
+            docx_save_asked_for_in_a_composition_runs_once_it_ends \
+            docx_notice_of_lost_text_outlives_the_save_it_was_found_in \
+            docx_polishing_every_paragraph_merges_with_a_few_local_edits \
+            single_file_watch_knows_its_file_by_either_unicode_form \
+            docx_blank_paragraphs_merge_only_where_their_place_is_certain \
+            docx_draft_notice_timers_never_reach_another_notice \
+            docx_draft_notice_goes_with_the_state_it_described \
+            docx_draft_copy_needs_a_conflict_that_is_still_there \
+            only_rendered_panes_own_the_shared_decode \
+            pending_decode_has_no_owner_after_its_last_lease_drops \
+            folded_work_drops_markdown_and_search_rebuilds_it_from_source \
+            single_file_watch_catches_atomic_rename_and_ignores_siblings \
+            single_file_watch_follows_a_symlink_to_its_target \
+            trim_sleeps_to_exact_deadlines_and_repeats_in_the_background \
+            resume_after_background_pause_rearms_without_false_stall \
+            terminal_poll_backs_off_when_idle_or_hidden \
+            notification_rule_next_transition_time_skips_past_and_returns_earliest_future \
+            codex_footer_clicks_through_subtitle_but_not_the_reveal_button \
+            cross_provider_codex_usage_switches_account_without_interrupting_active_chat \
+            pi_model_selector_keeps_all_rows_populated_deduplicated_and_isolated \
+            warm_coalesces_concurrent_and_fresh_requests \
+            codex_selection_rejects_stale_targets_and_isolates_project_defaults \
+            codex_picker_ignores_other_footers_and_reports_competing_writes \
+            codex_selection_keeps_running_turn_on_original_account \
+            usage_follows_a_focused_mono_pane_once_its_chat_loads \
+            a_restored_mono_pane_loads_its_chat_and_usage \
+            routing_is_by_billing_provider_not_model_brand \
+            selection_does_not_change_session_accounts_or_lease_visited_keys \
+            one_chat_switching_pi_models_keeps_every_billing_route_apart \
+            source_picker_works_without_a_model_and_returns_to_follow \
+            auto_resume_does_not_start_turns_during_exit_or_relaunch; do
+            grep -Eq "$name \.\.\. ok" "$RUNNER_TEMP/gpui-tests.log" || { echo "::error::$name did not pass"; exit 1; }
+          done
+
+  test-vendor:
+    if: github.repository == 's5s58v8nrn-rgb/workbench-build' && github.event.repository.private == false
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: vendor-macos-26-intel
+          workspaces: "crates/monocode-gpui -> target"
+          cache-on-failure: true
+      - name: Test vendored gpui-pre-macos window and display_link (host x86_64)
+        run: |
+          set -euo pipefail
+          OUT=$(cargo test --locked --manifest-path crates/monocode-gpui/Cargo.toml -p gpui-pre-macos --lib --profile native-dev -- --test-threads=1 window::tests display_link)
+          printf '%s\n' "$OUT"
+          for name in \
+            idle_frame_tracker_waits_for_grace_period_and_resets_on_demand \
+            frame_demand_stays_open_until_a_frame_answers_it \
+            composing_still_routes_cmd_shortcuts_to_keybindings; do
+            printf '%s\n' "$OUT" | grep -Eq "$name \.\.\. ok" || { echo "::error::$name did not pass"; exit 1; }
+          done

@@ -1,0 +1,95 @@
+--- a/index.ts
++++ b/index.ts
+@@ -99,6 +99,29 @@
+ 	}
+ }
+ 
++// MonoCode 只看得到文字回复，看不到 Claude Code 内部在跑的工具；长命令（比如等 CI）期间一个事件都没有。
++// 这里把正在执行的工具用 setStatus 报给 RPC 客户端，只在开始和结束时各发一次，不写进对话记录。
++const WAIT_KEY = "monocode:tool-wait";
++type ToolWait = { command?: string; deadline: number };
++const waits = new Map<string, ToolWait>();
++let ui: any;
++
++function toolTimeout(name: string, input: any): number {
++	const fallback = Number(process.env.BASH_DEFAULT_TIMEOUT_MS) || 120_000;
++	if (name !== "Bash") return fallback;
++	const max = Math.max(Number(process.env.BASH_MAX_TIMEOUT_MS) || 600_000, fallback);
++	return Math.min(Number(input?.timeout) || fallback, max);
++}
++function publishWaits() {
++	if (ui?.mode !== "rpc") return;
++	const list = [...waits.values()].map((w) => ({ command: w.command, timeoutMs: Math.max(0, w.deadline - Date.now()) }));
++	try {
++		ui.ui.setStatus(WAIT_KEY, list.length ? JSON.stringify(list) : undefined);
++	} catch {
++		ui = undefined; // 会话已换，旧的 ctx 不能再用
++	}
++}
++
+ function streamClaudeCode(model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
+ 	const stream = createAssistantMessageEventStream();
+ 	(async () => {
+@@ -197,6 +220,21 @@
+ 			if (signal?.aborted) throw new Error("Request was aborted");
+ 			stream.push({ type: "start", partial: output });
+ 			started = true;
++
++			// 这次回复里启动的工具，结束时（包括报错、取消）只清掉自己的
++			const running = new Set<string>();
++			const startTool = (part: any) => {
++				if (!part.id) return;
++				running.add(part.id);
++				const command = part.name === "Bash" ? String(part.input?.command ?? "").slice(0, 2000) : undefined;
++				waits.set(part.id, { command, deadline: Date.now() + toolTimeout(part.name, part.input) });
++				publishWaits();
++			};
++			const endTools = (ids: string[]) => {
++				let changed = false;
++				for (const id of ids) if (running.delete(id)) changed = waits.delete(id) || changed;
++				if (changed) publishWaits();
++			};
+ 
+ 			let result: any = null;
+ 			let stderr = "";
+@@ -235,8 +273,12 @@
+ 							if (part.type === "tool_use") {
+ 								appendActivity(`${activityIndex >= 0 ? "\n" : ""}🔧 ${toolLine(part.name, part.input)}`);
+ 								newSegment = true;
++								startTool(part);
+ 							}
+ 						}
++					} else if (e.type === "user") {
++						const content = e.message?.content;
++						if (Array.isArray(content)) endTools(content.filter((p: any) => p.type === "tool_result").map((p: any) => p.tool_use_id));
+ 					} else if (e.type === "result") {
+ 						result = e;
+ 					}
+@@ -251,12 +293,14 @@
+ 				});
+ 				proc.stderr.on("data", (d) => (stderr = (stderr + d.toString("utf8")).slice(-3000)));
+ 				proc.on("error", (err) => {
++					endTools([...running]);
+ 					stderr += `无法启动 Claude Code（claude 命令）：${err.message}`;
+ 					resolve();
+ 				});
+ 				proc.on("close", () => {
+ 					if (buf.trim()) handle(buf);
+ 					signal?.removeEventListener("abort", onAbort);
++					endTools([...running]);
+ 					resolve();
+ 				});
+ 			});
+@@ -294,6 +338,12 @@
+ }
+ 
+ export default function (pi: ExtensionAPI) {
++	pi.on("session_start", (_event, ctx) => {
++		ui = ctx;
++	});
++	pi.on("before_agent_start", (_event, ctx) => {
++		ui = ctx;
++	});
+ 	const base = { reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost: FREE, maxTokens: 128000, thinkingLevelMap: THINKING_LEVELS };
+ 	pi.registerProvider("claude-code", {
+ 		name: "Claude Code",
